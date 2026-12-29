@@ -326,7 +326,7 @@ func (t *TimerEngine) startTickerLocked() {
 	t.stopCh = stopCh
 
 	go func() {
-		ticker := time.NewTicker(200 * time.Millisecond)
+		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
 
 		for {

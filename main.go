@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/png"
 	"math"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,20 +81,31 @@ type pomodoroApp struct {
 	miniView   fyne.CanvasObject
 
 	// Focus tab widgets
-	modeButtons   map[TimerMode]*widget.Button
-	modeBgRects   map[TimerMode]*canvas.Rectangle
-	roundDotsBox  *fyne.Container
-	ringTrack     *canvas.Arc
-	ringProgress  *canvas.Arc
-	timerText     *canvas.Text
-	taskSubLabel  *canvas.Text
-	playPauseBtn  *widget.Button
-	addMinBtn     *widget.Button
-	resetBtn      *widget.Button
-	skipBtn       *widget.Button
-	activeCardBox *fyne.Container
-	activeTitle   *widget.Label
-	activeBadge   *widget.Label
+	modeButtons     map[TimerMode]*widget.Button
+	modeBgRects     map[TimerMode]*canvas.Rectangle
+	roundDotsBox    *fyne.Container
+	roundDotCircles []*canvas.Circle
+	ringTrack       *canvas.Arc
+	ringProgress    *canvas.Arc
+	timerText       *canvas.Text
+	taskSubLabel    *canvas.Text
+	playPauseBtn    *widget.Button
+	addMinBtn       *widget.Button
+	resetBtn        *widget.Button
+	skipBtn         *widget.Button
+	activeCardBox   *fyne.Container
+	activeTitle     *widget.Label
+	activeBadge     *widget.Label
+
+	// Render diff state (avoids redundant allocations/repaints per tick)
+	uiInitialized  bool
+	lastFormatted  string
+	lastAngleDeg   int
+	lastMiniFillW  int
+	lastRound      int
+	lastRoundsTot  int
+	lastRunning    bool
+	lastMode       TimerMode
 
 	// Mini-mode widgets
 	miniTimerText *canvas.Text
@@ -133,6 +145,8 @@ type pomodoroApp struct {
 }
 
 func main() {
+	debug.SetGCPercent(40)
+
 	store, err := OpenStore()
 	if err != nil {
 		panic(fmt.Errorf("failed to open sqlite store: %w", err))
@@ -677,6 +691,9 @@ func (p *pomodoroApp) toggleMiniMode() {
 		p.win.Resize(fyne.NewSize(normalWidth, normalHeight))
 	}
 
+	p.uiInitialized = false
+	p.applySnapshot(p.engine.Snapshot())
+
 	if p.trayMiniItem != nil {
 		if isMini {
 			p.trayMiniItem.Label = "Normal Mode"
@@ -728,99 +745,138 @@ func (p *pomodoroApp) onTimerComplete(ev CompletionEvent) {
 
 func (p *pomodoroApp) applySnapshot(snap TimerSnapshot) {
 	p.mu.Lock()
-	prevMode := p.lastSnap.Mode
 	p.lastSnap = snap
+	isMini := p.miniMode
 	p.mu.Unlock()
 
-	if prevMode != snap.Mode || p.theme.Mode() != snap.Mode {
+	firstDraw := !p.uiInitialized
+	modeChanged := firstDraw || p.lastMode != snap.Mode
+	runningChanged := firstDraw || p.lastRunning != snap.Running
+	roundChanged := firstDraw || p.lastRound != snap.Round || p.lastRoundsTot != snap.RoundsTotal
+
+	if modeChanged && p.theme.Mode() != snap.Mode {
 		p.theme.SetMode(snap.Mode)
 		p.fyneApp.Settings().SetTheme(p.theme)
 	}
 
 	accent := ModeAccentColor(snap.Mode)
 	formatted := formatClock(snap.Remaining)
+	textChanged := firstDraw || formatted != p.lastFormatted
 
-	// Focus ring & timer text
-	p.timerText.Text = formatted
-	p.timerText.Refresh()
-
-	p.ringProgress.FillColor = accent
-	p.ringProgress.StartAngle = 0
-	p.ringProgress.EndAngle = float32(snap.Progress * 360.0)
-	p.ringProgress.Refresh()
-
-	// Mode pills
-	for m, bg := range p.modeBgRects {
-		if m == snap.Mode {
-			bg.FillColor = accent
-		} else {
-			bg.FillColor = colorSurface
-		}
-		bg.Refresh()
+	angleDeg := int(snap.Progress * 360.0)
+	if angleDeg < 0 {
+		angleDeg = 0
+	} else if angleDeg > 360 {
+		angleDeg = 360
 	}
 
-	// Round dots
-	p.updateRoundDots(snap.Round, snap.RoundsTotal, accent)
-
-	// Play / Pause labels
-	if snap.Running {
-		p.playPauseBtn.SetText("Pause")
-		p.playPauseBtn.SetIcon(theme.MediaPauseIcon())
-		p.miniPlayBtn.SetIcon(theme.MediaPauseIcon())
+	if !isMini {
+		if textChanged {
+			p.timerText.Text = formatted
+			p.timerText.Refresh()
+		}
+		if modeChanged || angleDeg != p.lastAngleDeg {
+			p.ringProgress.FillColor = accent
+			p.ringProgress.StartAngle = 0
+			p.ringProgress.EndAngle = float32(angleDeg)
+			p.ringProgress.Refresh()
+			p.lastAngleDeg = angleDeg
+		}
+		if modeChanged {
+			for m, bg := range p.modeBgRects {
+				if m == snap.Mode {
+					bg.FillColor = accent
+				} else {
+					bg.FillColor = colorSurface
+				}
+				bg.Refresh()
+			}
+		}
+		if roundChanged || modeChanged {
+			p.updateRoundDots(snap.Round, snap.RoundsTotal, accent)
+		}
 	} else {
-		p.playPauseBtn.SetText("Start")
-		p.playPauseBtn.SetIcon(theme.MediaPlayIcon())
-		p.miniPlayBtn.SetIcon(theme.MediaPlayIcon())
-	}
-
-	// Mini-mode widgets
-	p.miniTimerText.Text = formatted
-	p.miniTimerText.Refresh()
-	p.miniModeBadge.Text = strings.ToUpper(snap.Mode.String())
-	p.miniModeBadge.Color = accent
-	p.miniModeBadge.Refresh()
-
-	barWidth := p.miniProgBg.Size().Width
-	if barWidth < 1 {
-		barWidth = 240
-	}
-	p.miniProgFill.FillColor = accent
-	p.miniProgFill.Resize(fyne.NewSize(barWidth*float32(snap.Progress), 5))
-	p.miniProgFill.Move(fyne.NewPos(0, 0))
-	p.miniProgFill.Refresh()
-
-	// Tray Play/Pause
-	if p.trayPlayItem != nil {
-		label := "Start"
-		if snap.Running {
-			label = "Pause"
+		if textChanged {
+			p.miniTimerText.Text = formatted
+			p.miniTimerText.Refresh()
 		}
-		if p.trayPlayItem.Label != label {
-			p.trayPlayItem.Label = label
-			if p.trayMenu != nil {
-				p.trayMenu.Refresh()
+		if modeChanged {
+			p.miniModeBadge.Text = strings.ToUpper(snap.Mode.String())
+			p.miniModeBadge.Color = accent
+			p.miniModeBadge.Refresh()
+		}
+		barWidth := p.miniProgBg.Size().Width
+		if barWidth < 1 {
+			barWidth = 240
+		}
+		fillW := int(barWidth * float32(snap.Progress))
+		if modeChanged || fillW != p.lastMiniFillW {
+			p.miniProgFill.FillColor = accent
+			p.miniProgFill.Resize(fyne.NewSize(float32(fillW), 5))
+			p.miniProgFill.Move(fyne.NewPos(0, 0))
+			p.miniProgFill.Refresh()
+			p.lastMiniFillW = fillW
+		}
+	}
+
+	if runningChanged {
+		if snap.Running {
+			p.playPauseBtn.SetText("Pause")
+			p.playPauseBtn.SetIcon(theme.MediaPauseIcon())
+			p.miniPlayBtn.SetIcon(theme.MediaPauseIcon())
+		} else {
+			p.playPauseBtn.SetText("Start")
+			p.playPauseBtn.SetIcon(theme.MediaPlayIcon())
+			p.miniPlayBtn.SetIcon(theme.MediaPlayIcon())
+		}
+
+		if p.trayPlayItem != nil {
+			label := "Start"
+			if snap.Running {
+				label = "Pause"
+			}
+			if p.trayPlayItem.Label != label {
+				p.trayPlayItem.Label = label
+				if p.trayMenu != nil {
+					p.trayMenu.Refresh()
+				}
 			}
 		}
 	}
+
+	p.uiInitialized = true
+	p.lastFormatted = formatted
+	p.lastRound = snap.Round
+	p.lastRoundsTot = snap.RoundsTotal
+	p.lastRunning = snap.Running
+	p.lastMode = snap.Mode
 }
 
 func (p *pomodoroApp) updateRoundDots(round, total int, accent color.NRGBA) {
 	if total < 1 {
 		total = 4
 	}
-	items := make([]fyne.CanvasObject, 0, total+2)
-	items = append(items, layout.NewSpacer())
-	for i := 1; i <= total; i++ {
-		dot := canvas.NewCircle(colorSurfaceAlt)
-		if i <= round {
-			dot.FillColor = accent
+	if len(p.roundDotCircles) != total {
+		p.roundDotCircles = make([]*canvas.Circle, total)
+		items := make([]fyne.CanvasObject, 0, total+2)
+		items = append(items, layout.NewSpacer())
+		for i := 0; i < total; i++ {
+			dot := canvas.NewCircle(colorSurfaceAlt)
+			p.roundDotCircles[i] = dot
+			items = append(items, container.NewGridWrap(fyne.NewSize(10, 10), dot))
 		}
-		dotWrap := container.NewGridWrap(fyne.NewSize(10, 10), dot)
-		items = append(items, dotWrap)
+		items = append(items, layout.NewSpacer())
+		p.roundDotsBox.Objects = items
+		p.roundDotsBox.Refresh()
 	}
-	items = append(items, layout.NewSpacer())
-	p.roundDotsBox.Objects = items
-	p.roundDotsBox.Refresh()
+	for i, dot := range p.roundDotCircles {
+		if i+1 <= round {
+			dot.FillColor = accent
+		} else {
+			dot.FillColor = colorSurfaceAlt
+		}
+		dot.Refresh()
+	}
 }
 
 func (p *pomodoroApp) reloadTasks() {

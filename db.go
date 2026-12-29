@@ -118,6 +118,8 @@ func (s *Store) migrate() error {
 	const schema = `
 PRAGMA foreign_keys = ON;
 PRAGMA secure_delete = ON;
+PRAGMA cache_size = -1024;
+PRAGMA temp_store = MEMORY;
 
 CREATE TABLE IF NOT EXISTS tasks (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
