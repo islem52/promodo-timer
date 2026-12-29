@@ -31,8 +31,8 @@ Requirements:
 - A C compiler (e.g., MSYS2/MinGW-w64 `gcc` on Windows for Fyne's OpenGL/GLFW bindings)
 
 ```bash
-git clone https://github.com/<your-username>/<your-repo>.git
-cd <your-repo>
+git clone https://github.com/islem52/promodo-timer.git
+cd promodo-timer
 go build -ldflags="-H windowsgui -s -w" -o pomodoro.exe .
 ```
 *(Omit `-H windowsgui` on Linux/macOS.)*
