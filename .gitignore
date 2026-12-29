@@ -1,0 +1,19 @@
+# Compiled binaries
+*.exe
+*.dll
+*.so
+*.dylib
+pomodoro
+
+# Local SQLite database and exported CSVs (never commit personal data)
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.csv
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
